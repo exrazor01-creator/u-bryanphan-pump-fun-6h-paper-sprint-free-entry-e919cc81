@@ -1,391 +1,496 @@
-"""Pump.fun 6H paper bot: acceleration-confirmed VWAP breakout with
-scale-out exits.
+"""Pump.fun 6h paper sprint bot: acceleration-confirmed VWAP breakout.
 
-The harness speaks agent-fun/replay/v2: it opens with a hello message
-(capital, caps, fees, seed), then streams one batch per slot -- each batch
-carrying the slot's events, marks, fills and account -- and expects exactly
-one reply of orders per batch, echoing the batch seq. This bot answers every
-batch with the orders decided from that batch's tape, and nothing else.
+A curve that is about to run does not drift up smoothly: its tape suddenly
+gets busy. Trade count in the last 60 slots jumps well above the count of
+the 60 slots before it, while buyers keep paying up. This bot buys that
+burst while it is still pushing new highs, and never buys the pullback
+after it.
 
-IDEA
-----
-A pump.fun curve that is about to run does not drift up smoothly: its tape
-suddenly gets busy. Trade count in the last 60 slots jumps to well above
-the count of the 60 slots before, while buyers keep paying up. This bot
-buys that burst while it is still pushing new highs -- not the pullback
-after it. Two grade-local runs of a dip-buying variant on the dev window
-lost money (-0.045 SOL on 13 trades, -0.073 SOL on 48 after loosening the
-filters): in this market a pullback off a burst is usually distribution,
-not a pause, so the entry was changed to continuation at the high. Three
-more runs then showed the acceleration trigger alone fires too late (v4:
--0.133 SOL, v5: -0.129 SOL, v6: 2 trades after a 1.3x run-up cap): the
-VWAP breakout now leads the entry and acceleration only confirms it.
+Entry, all on the curve's own trade tape (a curve becomes a candidate
+once its tape holds 48 trades; the VWAP then averages up to 64):
+  * price at least 8% above the volume-weighted average price of the last
+    64 trades, while at or within 1% of the highest trade price of the
+    last 300 slots;
+  * trade acceleration of at least 1.4x (trades in the last 60 slots
+    versus the 60 slots before them);
+  * buy flow dominant: at least 80% of the last 32 trades' SOL is buys,
+    from at least 5 distinct buyers, with net flow of at least 1.0 SOL;
+  * curve young: 10 to 3600 slots since creation, holding 0.3 to 70 SOL
+    of real reserves;
+  * skip curves already 2.0x over their first tape trade.
 
-* Rolling tape: for each curve keep the last 64 trades inside 900 slots.
-  From the tape compute the volume-weighted average trade price (VWAP), the
-  buy share of SOL flow, the net SOL flow, how many distinct wallets bought,
-  how concentrated the biggest buyer is, the trade count in the last 60
-  slots versus the 60 slots before that (acceleration), and the highest
-  trade price of the last 300 slots.
-* Entry: the price breaks at least 8% above the tape VWAP while sitting
-  at or within 1% of the recent trade high, with trade acceleration at
-  least 1.4x confirming the burst is still building. Buy flow dominant
-  (at least 80% of window SOL), broad (at least 5 distinct buyers) and
-  unconcentrated (top buyer at most 40%), net flow at least 1.0 SOL, and
-  the curve must still be young (10-3,600 slots) with real reserves in a
-  sane band (0.3-70 SOL). Skips curves already 2.0x over their first tape
-  trade. No entry on a curve whose price already fell below its VWAP: the
-  trend is gone.
-* Sizing scales with acceleration: a just-passing 1.4x burst gets 0.02 SOL,
-  a 4x+ burst gets 0.10 SOL (usually capped lower by the 1% of real
-  reserves order cap). Small stakes on weak bursts, bigger ones where the
-  crowd is clearly piling in; the cap is low on purpose, because one
-  0.20 SOL stake on a rug cost 0.039 SOL in the v7/v8 runs.
-* Exits scale out instead of selling everything at one level: sell half
-  the tokens at +15%, half of what is left at +35%, and let the remainder
-  ride under a trailing stop (armed at +12% peak, 6% giveback). A hard
-  stop at -3% caps every loser. A position also exits on a single whale
-  sell of 1.0+ SOL, when the tape goes quiet (no trade for 150 slots: the
-  crowd left), or after 3,600 slots held. One entry per curve, never
-  re-entered.
+Sizing scales with acceleration, 0.02 SOL for a just-passing 1.4x burst
+up to 0.10 SOL for a 4.0x or stronger burst, always capped by the
+harness's 1%-of-real-reserves order cap and by free cash.
 
-FEES
-----
-About 1.25% of curve fees each way plus 105,000 lamports of tx fees per
-order. A round trip here is one buy plus up to three sells, so the tx-fee
-part is at most 420,000 lamports; on the smallest 0.02 SOL stake the
-whole round trip costs roughly 4.6%, which is why the first scale-out
-sits at +15% and the hard stop at -3%. The guardrail needs round trips
-of at least 0.01 SOL on 20+ coins, and the smallest stake here is
-0.02 SOL.
+Exits scale out: sell half the tokens at +15%, half of what is left at
++35%, the rest rides under a trailing stop (armed once the peak reaches
++12%, exits on a 6% giveback). Hard stop at -3%. Also exits on a 1.0+
+SOL whale sell, when the tape goes quiet for 150 slots, or after 3600
+slots held. One entry per curve, never re-entered.
 
-Deterministic: every decision is a pure function of the hello and batch
-stream -- no clock, no randomness, no network -- so the two graded runs
-produce byte-identical action logs. Pure Python standard library only.
+Pure Python standard library. No clock, no randomness, no network, no
+environment reads: every decision is a function of the batches the
+harness sends, so the two graded executions produce byte-identical
+action logs.
 """
 
 import os
 import sys
-from collections import deque
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bot  # noqa: E402
+import makefun_bot
 
-LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
+LAMPORTS_PER_SOL = 1_000_000_000
 
-# --- tape window ---
-WINDOW_TRADES = 64        # trades kept per curve
-WINDOW_SLOTS = 900        # ...and no older than this many slots
-RECENT_SLOTS = 60         # acceleration lookback: last 60 slots vs prior 60
-HIGH_SLOTS = 300          # recent-high lookback for the dip measurement
-
-# --- entry filters ---
-MIN_AGE_SLOTS = 10        # skip the very first slots (bundle dumps)
-MAX_AGE_SLOTS = 3600      # ~24 min: only young curves
-MIN_WINDOW_TRADES = 10
+# --- entry gates -----------------------------------------------------------
+VWAP_TRADES = 64          # trades averaged into the VWAP
+MIN_TAPE_TRADES = 48      # trades a tape must hold before it can trigger
+FLOW_TRADES = 32          # trades averaged into the flow picture
+TAPE_KEEP = 256           # trades kept per curve (oldest trimmed away)
+BREAKOUT_ABOVE_VWAP = 1.08
+NEAR_HIGH = 0.99          # price must sit within 1% of the recent high
+HIGH_LOOKBACK_SLOTS = 300
+ACCEL_FAST_SLOTS = 60
+ACCEL_SLOW_SLOTS = 60
+MIN_ACCEL = 1.4
+ACCEL_FULL = 4.0          # acceleration at which sizing reaches its max
+MIN_BUY_SHARE = 0.80
 MIN_BUYERS = 5
-MIN_BUY_RATIO = 0.80      # buy SOL / total SOL in the window
 MIN_NET_FLOW_SOL = 1.0
-MAX_TOP_BUYER_SHARE = 0.40
-MIN_RECENT_TRADES = 6     # trades in the last RECENT_SLOTS
-MIN_ACCEL = 1.4           # recent 60-slot trade count vs prior 60 slots
-NEAR_HIGH = 0.99          # price at/above 99% of the recent high: pushing
-                          # new highs, not pulling back (see note below)
+MIN_AGE_SLOTS = 10
+MAX_AGE_SLOTS = 3600
 MIN_REAL_SOL = 0.3
 MAX_REAL_SOL = 70.0
-MAX_ENTRIES_PER_CURVE = 1
-REENTRY_COOLDOWN_SLOTS = 600
-MAX_NEW_PER_BATCH = 2
+MAX_RUNUP_VS_FIRST = 2.0
 
-MIN_VWAP_EDGE = 0.08      # price at least 8% above the tape VWAP
-MAX_RUN_UP = 2.0          # skip curves already 2.0x over first tape trade
+# --- sizing ----------------------------------------------------------------
+MIN_STAKE_SOL = 0.02
+MAX_STAKE_SOL = 0.10
 
-# --- acceleration-scaled sizing (SOL) ---
-STAKE_MIN_SOL = 0.02
-STAKE_MAX_SOL = 0.10
-ACCEL_CAP = 4.0           # acceleration at/above this gets the max stake
-MIN_STAKE_SOL = 0.012     # smallest buy worth sending
-
-# --- exits ---
-SCALE_OUT_1 = 0.15        # sell 50% of tokens at +15%
-SCALE_OUT_2 = 0.35        # sell 50% of the rest at +35%
-HARD_STOP = 0.03          # sell everything at -3%
-TRAIL_ARM = 0.12          # trailing stop arms once peak value is +12%
-TRAIL_GIVEBACK = 0.06     # ...then sell if value falls 6% off the peak
-WHALE_SELL_SOL = 1.0      # one sell this big ends the position
-DECAY_SLOTS = 150         # no trade for this long: the crowd left
+# --- exits -----------------------------------------------------------------
+SCALE_OUT_1 = 1.15        # sell half the tokens here
+SCALE_OUT_2 = 1.35        # sell half of the rest here
+TRAIL_ARM = 1.12          # peak must reach this before the trail arms
+TRAIL_GIVEBACK = 0.06     # exit when price falls this far under the peak
+HARD_STOP = 0.97          # exit everything at -3%
+WHALE_SELL_SOL = 1.0
+QUIET_SLOTS = 150
 MAX_HOLD_SLOTS = 3600
 
-BUY_SLIPPAGE_BPS = 10000
-SELL_SLIPPAGE_BPS = 10000
+SLIPPAGE_BPS = 500
+
+
+def _price_from_reserves(quote_lamports, token_units):
+    """SOL per token as a float; 0.0 when there is nothing to price."""
+    if token_units <= 0:
+        return 0.0
+    return quote_lamports / token_units
 
 
 class Tape:
-    """A curve's rolling trade tape, newest last."""
+    """The rolling trade record of one bonding curve.
 
-    __slots__ = ("created_slot", "first_price", "trades", "last_trade_slot")
+    Parallel lists, oldest first, trimmed to TAPE_KEEP entries. The first
+    trade's price is kept forever: it is the run-up reference even after
+    the tape itself has been trimmed.
+    """
 
-    def __init__(self, created_slot):
-        self.created_slot = created_slot
-        self.first_price = 0.0   # price of the first trade in the window
-        self.trades = deque()    # (slot, sol, tokens, is_buy, user)
-        self.last_trade_slot = created_slot
+    __slots__ = (
+        "slots",
+        "prices",
+        "sols",
+        "tokens",
+        "buys",
+        "users",
+        "first_price",
+        "birth_slot",
+        "last_slot",
+        "whale_slot",
+    )
 
-    def add(self, slot, sol, tokens, is_buy, user):
-        self.trades.append((slot, sol, tokens, is_buy, user))
-        self.last_trade_slot = slot
-        while len(self.trades) > WINDOW_TRADES:
-            self.trades.popleft()
-        while self.trades and slot - self.trades[0][0] > WINDOW_SLOTS:
-            self.trades.popleft()
-        if self.trades:
-            first = self.trades[0]
-            self.first_price = first[1] / first[2] if first[2] > 0 else 0.0
+    def __init__(self):
+        self.slots = []
+        self.prices = []
+        self.sols = []
+        self.tokens = []
+        self.buys = []
+        self.users = []
+        self.first_price = None
+        self.birth_slot = None
+        self.last_slot = None
+        self.whale_slot = None
 
-    def stats(self):
-        """Window aggregates: (n, buy_ratio, net_flow, buyers, top_share,
-        vwap, recent_high, accel)."""
-        n = len(self.trades)
+    def __len__(self):
+        return len(self.slots)
+
+    def add(self, slot, price, sol, tokens, is_buy, user):
+        if self.first_price is None:
+            self.first_price = price
+        if self.birth_slot is None:
+            self.birth_slot = slot
+        self.slots.append(slot)
+        self.prices.append(price)
+        self.sols.append(sol)
+        self.tokens.append(tokens)
+        self.buys.append(is_buy)
+        self.users.append(user)
+        self.last_slot = slot
+        if not is_buy and sol >= WHALE_SELL_SOL * LAMPORTS_PER_SOL:
+            self.whale_slot = slot
+        if len(self.slots) > TAPE_KEEP:
+            cut = len(self.slots) - TAPE_KEEP
+            self.slots = self.slots[cut:]
+            self.prices = self.prices[cut:]
+            self.sols = self.sols[cut:]
+            self.tokens = self.tokens[cut:]
+            self.buys = self.buys[cut:]
+            self.users = self.users[cut:]
+
+    def vwap(self, count):
+        """Volume-weighted average trade price over the last `count` trades."""
+        sols = self.sols[-count:]
+        tokens = self.tokens[-count:]
+        total_tokens = sum(tokens)
+        if total_tokens <= 0:
+            return 0.0
+        return sum(sols) / total_tokens
+
+    def flow(self, count):
+        """Buy SOL, total SOL, net SOL and distinct buyers over the last trades."""
+        sols = self.sols[-count:]
+        buys = self.buys[-count:]
+        users = self.users[-count:]
         buy_sol = 0
-        sell_sol = 0
-        vwap_sol = 0
-        vwap_tok = 0
-        high = 0.0
-        buyers = {}
-        recent = 0
-        older = 0
-        newest_slot = self.trades[-1][0] if n else 0
-        for slot, sol, tokens, is_buy, user in self.trades:
-            vwap_sol += sol
-            vwap_tok += tokens
-            price = sol / tokens if tokens > 0 else 0.0
-            if slot >= newest_slot - HIGH_SLOTS and price > high:
-                high = price
-            if slot >= newest_slot - RECENT_SLOTS:
-                recent += 1
-            elif slot >= newest_slot - 2 * RECENT_SLOTS:
-                older += 1
+        total_sol = 0
+        buyers = set()
+        for sol, is_buy, user in zip(sols, buys, users):
+            total_sol += sol
             if is_buy:
                 buy_sol += sol
-                buyers[user] = buyers.get(user, 0) + sol
-            else:
-                sell_sol += sol
-        total = buy_sol + sell_sol
-        buy_ratio = buy_sol / total if total > 0 else 0.0
-        top_share = max(buyers.values()) / buy_sol if buy_sol > 0 and buyers else 0.0
-        vwap = vwap_sol / vwap_tok if vwap_tok > 0 else 0.0
-        accel = recent / older if older >= 3 else 0.0
-        return (n, buy_ratio, buy_sol - sell_sol, len(buyers), top_share,
-                vwap, high, accel)
+                buyers.add(user)
+        return buy_sol, total_sol, 2 * buy_sol - total_sol, len(buyers)
+
+    def high_since(self, now, lookback_slots):
+        """Highest trade price in the last `lookback_slots` slots."""
+        floor = now - lookback_slots
+        best = 0.0
+        for slot, price in zip(self.slots, self.prices):
+            if slot > floor and price > best:
+                best = price
+        return best
+
+    def count_since(self, now, lookback_slots):
+        """Trades in the last `lookback_slots` slots."""
+        floor = now - lookback_slots
+        count = 0
+        for slot in reversed(self.slots):
+            if slot <= floor:
+                break
+            count += 1
+        return count
+
+    def count_between(self, now, near_slots, far_slots):
+        """Trades in the window (now-far_slots, now-near_slots]."""
+        low = now - far_slots
+        high = now - near_slots
+        count = 0
+        for slot in reversed(self.slots):
+            if slot <= low:
+                break
+            if slot <= high:
+                count += 1
+        return count
+
+    def acceleration(self, now):
+        """Recent trade rate over the earlier trade rate.
+
+        Trades in the last ACCEL_FAST_SLOTS slots, per slot, divided by
+        trades in the ACCEL_SLOW_SLOTS slots before them, per slot. A
+        curve with no earlier trades scores its recent count, capped.
+        """
+        fast = self.count_since(now, ACCEL_FAST_SLOTS)
+        slow = self.count_between(now, ACCEL_FAST_SLOTS, ACCEL_FAST_SLOTS + ACCEL_SLOW_SLOTS)
+        if slow <= 0:
+            return min(float(fast), ACCEL_FULL)
+        rate = (fast / ACCEL_FAST_SLOTS) / (slow / ACCEL_SLOW_SLOTS)
+        return min(rate, ACCEL_FULL)
 
 
-class Position:
-    """A live (or in-flight) position and its exit state."""
+class Book:
+    """What the bot remembers about one open position."""
 
-    __slots__ = ("entry_slot", "stage", "peak_value")
+    __slots__ = ("entry_price", "peak_price", "entry_slot", "sold_first", "sold_second")
 
-    def __init__(self, entry_slot):
+    def __init__(self, entry_price, entry_slot):
+        self.entry_price = entry_price
+        self.peak_price = entry_price
         self.entry_slot = entry_slot
-        self.stage = 0       # 0 = whole, 1 = half sold, 2 = quarter left
-        self.peak_value = 0
-
-
-tapes = {}        # mint -> Tape, insertion ordered
-positions = {}    # mint -> Position
-entries = {}      # mint -> number of entries taken
-last_exit = {}    # mint -> slot of the last full exit (re-entry cooldown)
-
-
-def price_of(curve):
-    """Current price: virtual quote per virtual token."""
-    if curve is None or curve.virtual_token_reserves <= 0:
-        return 0.0
-    return curve.virtual_quote_reserves / curve.virtual_token_reserves
-
-
-def position_value(state, mint):
-    """Liquidation value of a held position in lamports (before fees)."""
-    holding = state.positions.get(mint)
-    curve = state.curves.get(mint)
-    if holding is None or curve is None:
-        return 0
-    price = price_of(curve)
-    if price <= 0:
-        return 0
-    return int(holding.token_amount * price)
+        self.sold_first = False
+        self.sold_second = False
 
 
 def stake_for(accel):
-    """Stake in lamports, scaled by acceleration: 1.8x -> min stake,
-    4.0x and above -> max stake, linear in between."""
-    frac = (accel - MIN_ACCEL) / (ACCEL_CAP - MIN_ACCEL)
-    if frac < 0.0:
-        frac = 0.0
-    elif frac > 1.0:
-        frac = 1.0
-    return int((STAKE_MIN_SOL + (STAKE_MAX_SOL - STAKE_MIN_SOL) * frac)
-               * LAMPORTS)
+    """Stake in lamports, growing with acceleration from 0.02 to 0.10 SOL."""
+    span = ACCEL_FULL - MIN_ACCEL
+    share = (accel - MIN_ACCEL) / span
+    if share < 0.0:
+        share = 0.0
+    if share > 1.0:
+        share = 1.0
+    stake_sol = MIN_STAKE_SOL + (MAX_STAKE_SOL - MIN_STAKE_SOL) * share
+    return int(stake_sol * LAMPORTS_PER_SOL)
+
+
+class Engine:
+    """One run of the strategy: tapes, books and the entered set."""
+
+    def __init__(self):
+        self.tapes = {}
+        self.books = {}
+        self.entered = set()
+        self.touched = {}
+
+    # -- folding the harness's batches --------------------------------------
+    def note_events(self, batch):
+        """Record this batch's events on the curves' tapes.
+
+        Only the mints that traded this batch can have changed their
+        entry picture, so they are remembered (in arrival order) as the
+        entry candidates for this batch.
+        """
+        self.touched = {}
+        for event in batch["events"]:
+            kind = event["event"]
+            mint = event["mint"]
+            if kind == "TradeEvent":
+                tape = self.tapes.get(mint)
+                if tape is None:
+                    tape = self.tapes[mint] = Tape()
+                price = _price_from_reserves(
+                    int(event["virtual_sol_reserves"]),
+                    int(event["virtual_token_reserves"]),
+                )
+                tape.add(
+                    int(event["slot"]),
+                    price,
+                    int(event["sol_amount"]),
+                    int(event["token_amount"]),
+                    bool(event["is_buy"]),
+                    event["user"],
+                )
+                self.touched[mint] = True
+            elif kind == "CreateEvent":
+                tape = self.tapes.get(mint)
+                if tape is None:
+                    tape = self.tapes[mint] = Tape()
+                if tape.birth_slot is None:
+                    tape.birth_slot = int(event["slot"])
+
+    # -- exits ---------------------------------------------------------------
+    def exits(self, state, orders):
+        """Decide sells for every open position. Returns the sell orders."""
+        now = state.slot
+        cap = state.hello["caps"]["max_orders_per_batch"]
+        pending_sells = set()
+        for pending in state.pending.values():
+            if pending.order["side"] == "sell":
+                pending_sells.add(pending.order["mint"])
+        for mint, holding in state.positions.items():
+            if len(orders) >= cap:
+                break
+            if mint in pending_sells:
+                continue
+            curve = state.curves.get(mint)
+            if curve is None or curve.virtual_token_reserves <= 0:
+                continue
+            tokens = holding.token_amount
+            if tokens <= 0:
+                continue
+            book = self.books.get(mint)
+            if book is None:
+                entry_price = holding.cost_lamports / tokens
+                book = self.books[mint] = Book(entry_price, now)
+            price = _price_from_reserves(
+                curve.virtual_quote_reserves, curve.virtual_token_reserves
+            )
+            if price <= 0.0:
+                continue
+            if price > book.peak_price:
+                book.peak_price = price
+            tape = self.tapes.get(mint)
+
+            full_exit = False
+            if price <= book.entry_price * HARD_STOP:
+                full_exit = True
+            elif (
+                book.peak_price >= book.entry_price * TRAIL_ARM
+                and price <= book.peak_price * (1.0 - TRAIL_GIVEBACK)
+            ):
+                full_exit = True
+            elif (
+                tape is not None
+                and tape.whale_slot is not None
+                and tape.whale_slot >= book.entry_slot
+            ):
+                full_exit = True
+            elif tape is not None and now - tape.last_slot >= QUIET_SLOTS:
+                full_exit = True
+            elif now - book.entry_slot >= MAX_HOLD_SLOTS:
+                full_exit = True
+            if full_exit:
+                orders.append(
+                    {
+                        "side": "sell",
+                        "mint": mint,
+                        "token_amount": tokens,
+                        "max_slippage_bps": SLIPPAGE_BPS,
+                    }
+                )
+                continue
+            if not book.sold_first and price >= book.entry_price * SCALE_OUT_1:
+                half = tokens // 2
+                if half > 0:
+                    orders.append(
+                        {
+                            "side": "sell",
+                            "mint": mint,
+                            "token_amount": half,
+                            "max_slippage_bps": SLIPPAGE_BPS,
+                        }
+                    )
+                    book.sold_first = True
+            elif not book.sold_second and price >= book.entry_price * SCALE_OUT_2:
+                half = tokens // 2
+                if half > 0:
+                    orders.append(
+                        {
+                            "side": "sell",
+                            "mint": mint,
+                            "token_amount": half,
+                            "max_slippage_bps": SLIPPAGE_BPS,
+                        }
+                    )
+                    book.sold_second = True
+        for mint in list(self.books):
+            if mint not in state.positions:
+                del self.books[mint]
+        return orders
+
+    # -- entries -------------------------------------------------------------
+    def entries(self, state, orders):
+        """Decide buys among the curves that traded this batch."""
+        now = state.slot
+        cap = state.hello["caps"]["max_orders_per_batch"]
+        max_open = state.hello["caps"]["max_open_positions"]
+        committed = state.committed_position_count()
+        pending_buys = set()
+        for pending in state.pending.values():
+            if pending.order["side"] == "buy":
+                pending_buys.add(pending.order["mint"])
+        free_cash = state.free_cash_lamports()
+        fee = state.tx_fee_lamports()
+        spent = 0
+        for mint in self.touched:
+            if len(orders) >= cap:
+                break
+            if committed >= max_open:
+                break
+            if mint in self.entered or mint in state.positions:
+                continue
+            if mint in pending_buys:
+                continue
+            curve = state.curves.get(mint)
+            if curve is None or curve.complete:
+                continue
+            tape = self.tapes.get(mint)
+            if tape is None or len(tape) < MIN_TAPE_TRADES:
+                continue
+            if tape.first_price is None or tape.first_price <= 0.0:
+                continue
+            birth = tape.birth_slot
+            if birth is None and curve.created_slot is not None:
+                birth = curve.created_slot
+            if birth is None:
+                continue
+            age = now - birth
+            if age < MIN_AGE_SLOTS or age > MAX_AGE_SLOTS:
+                continue
+            real_sol = curve.real_quote_reserves / LAMPORTS_PER_SOL
+            if real_sol < MIN_REAL_SOL or real_sol > MAX_REAL_SOL:
+                continue
+            if curve.virtual_token_reserves <= 0:
+                continue
+            price = _price_from_reserves(
+                curve.virtual_quote_reserves, curve.virtual_token_reserves
+            )
+            if price <= 0.0:
+                continue
+            if price >= MAX_RUNUP_VS_FIRST * tape.first_price:
+                continue
+            vwap = tape.vwap(VWAP_TRADES)
+            if vwap <= 0.0 or price < BREAKOUT_ABOVE_VWAP * vwap:
+                continue
+            recent_high = tape.high_since(now, HIGH_LOOKBACK_SLOTS)
+            if recent_high <= 0.0 or price < NEAR_HIGH * recent_high:
+                continue
+            accel = tape.acceleration(now)
+            if accel < MIN_ACCEL:
+                continue
+            buy_sol, total_sol, net_sol, buyers = tape.flow(FLOW_TRADES)
+            if total_sol <= 0 or buy_sol < MIN_BUY_SHARE * total_sol:
+                continue
+            if buyers < MIN_BUYERS:
+                continue
+            if net_sol < MIN_NET_FLOW_SOL * LAMPORTS_PER_SOL:
+                continue
+            stake = stake_for(accel)
+            reserve_cap = state.max_buy_lamports(mint)
+            if reserve_cap > 0:
+                stake = min(stake, reserve_cap)
+            room = free_cash - spent - 3 * fee
+            stake = min(stake, room)
+            if stake < int(MIN_STAKE_SOL * LAMPORTS_PER_SOL):
+                continue
+            orders.append(
+                {
+                    "side": "buy",
+                    "mint": mint,
+                    "quote_lamports": stake,
+                    "max_slippage_bps": SLIPPAGE_BPS,
+                }
+            )
+            self.entered.add(mint)
+            committed += 1
+            spent += stake + fee
+        return orders
+
+
+ENGINE = None
+
+
+def on_hello(state):
+    global ENGINE
+    ENGINE = Engine()
 
 
 def on_batch(state, batch):
-    slot = state.slot
+    ENGINE.note_events(batch)
     orders = []
-    tx = state.tx_fee_lamports()
-    free = state.free_cash_lamports()
-    dirty = {}       # mints whose tape moved this batch, in event order
-    whale_sold = set()
-
-    # --- fold this batch's events into the tapes ---
-    for e in batch["events"]:
-        kind = e["event"]
-        mint = e["mint"]
-        if kind == "CreateEvent":
-            tapes[mint] = Tape(e["slot"])
-            dirty[mint] = True
-        elif kind == "TradeEvent":
-            tape = tapes.get(mint)
-            if tape is None:
-                tape = tapes[mint] = Tape(e["slot"])
-            sol = int(e["sol_amount"])
-            tokens = int(e["token_amount"])
-            tape.add(e["slot"], sol, tokens, e["is_buy"], e["user"])
-            dirty[mint] = True
-            if not e["is_buy"] and sol >= int(WHALE_SELL_SOL * LAMPORTS):
-                whale_sold.add(mint)
-        else:  # CompleteEvent
-            tapes.pop(mint, None)
-            positions.pop(mint, None)
-
-    # --- exits first: free slots and cash before entering ---
-    pending_buys = {p.order["mint"] for p in state.pending.values()
-                    if p.order["side"] == "buy"}
-    pending_sells = {p.order["mint"] for p in state.pending.values()
-                     if p.order["side"] == "sell"}
-    # A holding whose sell was rejected is still ours and still needs
-    # an exit, so re-track it instead of dropping it.
-    for mint in state.positions:
-        if mint not in positions and mint not in pending_sells:
-            positions[mint] = Position(slot)
-    for mint in list(positions):
-        holding = state.positions.get(mint)
-        curve = state.curves.get(mint)
-        if holding is None:
-            if mint in pending_buys:
-                continue
-            positions.pop(mint, None)
-            continue
-        if curve is None or curve.complete:
-            positions.pop(mint, None)
-            continue
-        pos = positions[mint]
-        value = position_value(state, mint)
-        cost = holding.cost_lamports
-        if cost <= 0 or value <= 0:
-            continue
-        if value > pos.peak_value:
-            pos.peak_value = value
-        tape = tapes.get(mint)
-        last_trade = tape.last_trade_slot if tape is not None else pos.entry_slot
-        sell_all = False
-        sell_half = False
-        if value <= int(cost * (1 - HARD_STOP)):
-            sell_all = True
-        elif mint in whale_sold:
-            sell_all = True
-        elif slot - last_trade >= DECAY_SLOTS:
-            sell_all = True
-        elif slot - pos.entry_slot >= MAX_HOLD_SLOTS:
-            sell_all = True
-        elif (pos.peak_value >= int(cost * (1 + TRAIL_ARM))
-                and value <= int(pos.peak_value * (1 - TRAIL_GIVEBACK))):
-            sell_all = True
-        elif pos.stage == 0 and value >= int(cost * (1 + SCALE_OUT_1)):
-            sell_half = True
-        elif pos.stage == 1 and value >= int(cost * (1 + SCALE_OUT_2)):
-            sell_half = True
-        if sell_all:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            positions.pop(mint, None)
-            last_exit[mint] = slot
-        elif sell_half:
-            half = holding.token_amount // 2
-            if half > 0:
-                orders.append({"side": "sell", "mint": mint,
-                               "token_amount": half,
-                               "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                pos.stage += 1
-
-    # --- entries: only tapes that moved this batch can newly trigger ---
-    caps = state.hello["caps"]
-    open_slots = caps["max_open_positions"] - state.committed_position_count()
-    new_entries = 0
-    if open_slots > 0:
-        for mint in dirty:
-            if new_entries >= MAX_NEW_PER_BATCH or open_slots <= 0:
-                break
-            if mint in positions or mint in pending_buys:
-                continue
-            if entries.get(mint, 0) >= MAX_ENTRIES_PER_CURVE:
-                continue
-            if mint in last_exit and slot - last_exit[mint] < REENTRY_COOLDOWN_SLOTS:
-                continue
-            tape = tapes.get(mint)
-            curve = state.curves.get(mint)
-            if tape is None or curve is None or curve.complete:
-                continue
-            age = slot - tape.created_slot
-            if age < MIN_AGE_SLOTS or age > MAX_AGE_SLOTS:
-                continue
-            (n, buy_ratio, net_flow, buyers, top_share,
-             vwap, high, accel) = tape.stats()
-            if n < MIN_WINDOW_TRADES:
-                continue
-            if buyers < MIN_BUYERS or accel < MIN_ACCEL:
-                continue
-            if buy_ratio < MIN_BUY_RATIO or top_share > MAX_TOP_BUYER_SHARE:
-                continue
-            if net_flow < int(MIN_NET_FLOW_SOL * LAMPORTS):
-                continue
-            price = price_of(curve)
-            if price <= 0 or vwap <= 0 or high <= 0:
-                continue
-            if price < vwap * (1 + MIN_VWAP_EDGE):
-                continue
-            if price < high * NEAR_HIGH:
-                continue
-            if tape.first_price > 0 and price > tape.first_price * MAX_RUN_UP:
-                continue
-            real_sol = curve.real_quote_reserves / LAMPORTS
-            if real_sol < MIN_REAL_SOL or real_sol > MAX_REAL_SOL:
-                continue
-            stake = min(stake_for(accel), state.max_buy_lamports(mint))
-            if stake < int(MIN_STAKE_SOL * LAMPORTS):
-                continue
-            if free < stake + tx:
-                continue
-            entries[mint] = entries.get(mint, 0) + 1
-            positions[mint] = Position(slot)
-            orders.append({"side": "buy", "mint": mint,
-                           "quote_lamports": stake,
-                           "max_slippage_bps": BUY_SLIPPAGE_BPS})
-            free -= stake + tx
-            open_slots -= 1
-            new_entries += 1
-
-    # --- prune tapes that went quiet long ago (keeps memory flat) ---
-    if state.seq % 500 == 0:
-        cutoff = slot - MAX_AGE_SLOTS
-        for mint in list(tapes):
-            tape = tapes[mint]
-            if (tape.last_trade_slot < cutoff and mint not in positions
-                    and mint not in pending_buys):
-                del tapes[mint]
-
+    ENGINE.exits(state, orders)
+    ENGINE.entries(state, orders)
     return orders
 
 
-if __name__ == "__main__":
-    makefun_bot.run(on_batch)
+def on_done(state, done):
+    cash_sol = state.cash / LAMPORTS_PER_SOL
+    held = len(state.positions)
+    print(
+        "done: cash %.4f SOL, %d open positions, %d curves entered"
+        % (cash_sol, held, len(ENGINE.entered)),
+        file=sys.stderr,
+    )
+
+
+makefun_bot.run(on_batch, on_hello=on_hello, on_done=on_done)
